@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -85,6 +86,9 @@ static void write_cb(uv_write_t *req, int unused) {
 pty_process *process_init(void *ctx, uv_loop_t *loop, char *argv[], char *envp[]) {
   pty_process *process = xmalloc(sizeof(pty_process));
   memset(process, 0, sizeof(pty_process));
+#ifndef _WIN32
+  process->pty = -1;
+#endif
   process->ctx = ctx;
   process->loop = loop;
   process->argv = argv;
@@ -99,21 +103,48 @@ bool process_running(pty_process *process) {
   return process != NULL && process->pid > 0 && uv_kill(process->pid, 0) == 0;
 }
 
+void pty_close(pty_process *process) {
+  if (process == NULL) return;
+#ifdef _WIN32
+  if (process->pty != NULL) {
+    pClosePseudoConsole(process->pty);
+    process->pty = NULL;
+  }
+#else
+  if (process->pty >= 0) {
+    close(process->pty);
+    process->pty = -1;
+  }
+#endif
+  if (process->in != NULL) {
+    uv_close((uv_handle_t *) process->in, close_cb);
+    process->in = NULL;
+  }
+  if (process->out != NULL) {
+    uv_read_stop((uv_stream_t *) process->out);
+    uv_close((uv_handle_t *) process->out, close_cb);
+    process->out = NULL;
+  }
+}
+
 void process_free(pty_process *process) {
   if (process == NULL) return;
+  if (process->kill_timer != NULL) {
+    uv_timer_stop(process->kill_timer);
+    process->kill_timer->data = NULL;
+    uv_close((uv_handle_t *) process->kill_timer, close_cb);
+    process->kill_timer = NULL;
+  }
+  pty_close(process);
 #ifdef _WIN32
   if (process->si.lpAttributeList != NULL) {
     DeleteProcThreadAttributeList(process->si.lpAttributeList);
     free(process->si.lpAttributeList);
   }
-  if (process->pty != NULL) pClosePseudoConsole(process->pty);
   if (process->handle != NULL) CloseHandle(process->handle);
 #else
-  close(process->pty);
-  uv_thread_join(&process->tid);
+  if (process->pid > 0) uv_thread_join(&process->tid);
 #endif
-  if (process->in != NULL) uv_close((uv_handle_t *) process->in, close_cb);
-  if (process->out != NULL) uv_close((uv_handle_t *) process->out, close_cb);
   if (process->argv != NULL) free(process->argv);
   if (process->cwd != NULL) free(process->cwd);
   char **p = process->envp;
@@ -122,20 +153,20 @@ void process_free(pty_process *process) {
 }
 
 void pty_pause(pty_process *process) {
-  if (process == NULL) return;
+  if (process == NULL || process->out == NULL) return;
   if (process->paused) return;
   uv_read_stop((uv_stream_t *) process->out);
 }
 
 void pty_resume(pty_process *process) {
-  if (process == NULL) return;
+  if (process == NULL || process->out == NULL) return;
   if (!process->paused) return;
   process->out->data = process;
   uv_read_start((uv_stream_t *) process->out, alloc_cb, read_cb);
 }
 
 int pty_write(pty_process *process, pty_buf_t *buf) {
-  if (process == NULL) {
+  if (process == NULL || process->in == NULL) {
     pty_buf_free(buf);
     return UV_ESRCH;
   }
@@ -149,9 +180,11 @@ bool pty_resize(pty_process *process) {
   if (process == NULL) return false;
   if (process->columns <= 0 || process->rows <= 0) return false;
 #ifdef _WIN32
+  if (process->pty == NULL) return false;
   COORD size = {(int16_t) process->columns, (int16_t) process->rows};
   return pResizePseudoConsole(process->pty, size) == S_OK;
 #else
+  if (process->pty < 0) return false;
   struct winsize size = {process->rows, process->columns, 0, 0};
   return ioctl(process->pty, TIOCSWINSZ, &size) == 0;
 #endif
@@ -163,6 +196,43 @@ bool pty_kill(pty_process *process, int sig) {
   return TerminateProcess(process->handle, 1) != 0;
 #else
   return uv_kill(-process->pid, sig) == 0;
+#endif
+}
+
+#ifndef _WIN32
+static void kill_timer_cb(uv_timer_t *timer) {
+  pty_process *process = (pty_process *) timer->data;
+  if (process != NULL) {
+    process->kill_timer = NULL;
+    if (process_running(process)) {
+      if (!pty_kill(process, SIGKILL)) {
+        uv_kill(process->pid, SIGKILL);
+      }
+    }
+  }
+  uv_close((uv_handle_t *) timer, close_cb);
+}
+#endif
+
+bool pty_kill_timeout(pty_process *process, uint64_t timeout_ms) {
+  if (process == NULL || process->kill_timer != NULL) return false;
+#ifndef _WIN32
+  process->kill_timer = xmalloc(sizeof(uv_timer_t));
+  if (uv_timer_init(process->loop, process->kill_timer) != 0) {
+    free(process->kill_timer);
+    process->kill_timer = NULL;
+    return false;
+  }
+  process->kill_timer->data = process;
+  if (uv_timer_start(process->kill_timer, kill_timer_cb, timeout_ms, 0) != 0) {
+    uv_close((uv_handle_t *) process->kill_timer, close_cb);
+    process->kill_timer = NULL;
+    return false;
+  }
+  return true;
+#else
+  (void) timeout_ms;
+  return false;
 #endif
 }
 

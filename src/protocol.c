@@ -1,6 +1,9 @@
 #include <errno.h>
 #include <json.h>
 #include <libwebsockets.h>
+#ifndef _WIN32
+#include <signal.h>
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -376,10 +379,15 @@ int callback_tty(struct lws *wsi, enum lws_callback_reasons reason, void *user, 
 
       if (pss->process != NULL) {
         ((pty_ctx_t *)pss->process->ctx)->ws_closed = true;
+        pty_close(pss->process);
         if (process_running(pss->process)) {
-          pty_pause(pss->process);
           lwsl_notice("killing process, pid: %d\n", pss->process->pid);
           pty_kill(pss->process, server->sig_code);
+#ifndef _WIN32
+          if (server->sig_code != SIGKILL) {
+            pty_kill_timeout(pss->process, 3000);
+          }
+#endif
         }
       }
 

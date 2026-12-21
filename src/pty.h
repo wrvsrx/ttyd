@@ -44,6 +44,7 @@ struct pty_process_ {
 
   uv_loop_t *loop;
   uv_async_t async;
+  uv_timer_t *kill_timer;
   uv_pipe_t *in;
   uv_pipe_t *out;
   bool paused;
@@ -59,10 +60,12 @@ pty_process *process_init(void *ctx, uv_loop_t *loop, char *argv[], char *envp[]
 bool process_running(pty_process *process);
 void process_free(pty_process *process);
 int pty_spawn(pty_process *process, pty_read_cb read_cb, pty_exit_cb exit_cb);
+void pty_close(pty_process *process);
 void pty_pause(pty_process *process);
 void pty_resume(pty_process *process);
 int pty_write(pty_process *process, pty_buf_t *buf);
 bool pty_resize(pty_process *process);
 bool pty_kill(pty_process *process, int sig);
+bool pty_kill_timeout(pty_process *process, uint64_t timeout_ms);
 
 #endif  // TTYD_PTY_H
